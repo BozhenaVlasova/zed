@@ -60,6 +60,9 @@ const TYPESCRIPT_PLAYWRIGHT_PACKAGE_PATH_VARIABLE: VariableName =
 const TYPESCRIPT_PLAYWRIGHT_TEST_FILTER_VARIABLE: VariableName =
     VariableName::Custom(Cow::Borrowed("TYPESCRIPT_PLAYWRIGHT_TEST_FILTER"));
 
+const TYPESCRIPT_PLAYWRIGHT_RUNNABLE_KIND_VARIABLE: VariableName =
+    VariableName::Custom(Cow::Borrowed("TYPESCRIPT_PLAYWRIGHT_RUNNABLE_KIND"));
+
 const TYPESCRIPT_JASMINE_PACKAGE_PATH_VARIABLE: VariableName =
     VariableName::Custom(Cow::Borrowed("TYPESCRIPT_JASMINE_PACKAGE_PATH"));
 
@@ -83,7 +86,11 @@ impl PackageJsonData {
         }
         if has_playwright {
             task_templates.0.push(TaskTemplate {
-                label: format!("playwright test {}", VariableName::Symbol.template_value()),
+                label: format!(
+                    "playwright {} {}",
+                    TYPESCRIPT_PLAYWRIGHT_RUNNABLE_KIND_VARIABLE.template_value(),
+                    VariableName::Symbol.template_value(),
+                ),
                 command: TYPESCRIPT_RUNNER_VARIABLE.template_value(),
                 args: vec![
                     "exec".to_owned(),
@@ -458,10 +465,22 @@ async fn detect_package_manager(
     "npm"
 }
 
-fn playwright_test_filter(buffer: &BufferSnapshot, range: Range<Anchor>, file: &str) -> Option<String> {
+fn playwright_runnable_context(
+    buffer: &BufferSnapshot,
+    range: Range<Anchor>,
+    file: &str,
+) -> Option<(&'static str, String)> {
     let call = std::iter::successors(buffer.syntax_ancestor(range), |node| node.parent())
         .find(|node| node.kind() == "call_expression")?;
     let line = call.start_position().row + 1;
+    let is_suite = std::iter::successors(call.child_by_field_name("function"), |function| {
+        function.child_by_field_name("object")
+    })
+    .any(|function| {
+        let name = function.child_by_field_name("property").unwrap_or(function);
+        buffer.text_for_range(name.byte_range()).eq("describe".chars())
+    });
+    let kind = if is_suite { "suite" } else { "test" };
 
     // Playwright expects a file regex. Encode punctuation that could also be interpreted by the shell.
     let mut pattern = String::new();
@@ -473,7 +492,7 @@ fn playwright_test_filter(buffer: &BufferSnapshot, range: Range<Anchor>, file: &
             _ => pattern.push_str(&format!(r"\u{unit:04x}")),
         }
     }
-    Some(format!("/^{pattern}$/:{line}"))
+    Some((kind, format!("/^{pattern}$/:{line}")))
 }
 
 impl ContextProvider for TypeScriptContextProvider {
@@ -562,9 +581,13 @@ impl ContextProvider for TypeScriptContextProvider {
         let file_path = buffer.file().map(|file| file.path());
         if current_vars.get(&VariableName::Symbol).is_some()
             && let Some(file) = current_vars.get(&VariableName::File)
-            && let Some(filter) =
-                playwright_test_filter(&buffer.snapshot(), location.file_location.range.clone(), file)
+            && let Some((kind, filter)) = playwright_runnable_context(
+                &buffer.snapshot(),
+                location.file_location.range.clone(),
+                file,
+            )
         {
+            vars.insert(TYPESCRIPT_PLAYWRIGHT_RUNNABLE_KIND_VARIABLE, kind.to_owned());
             vars.insert(TYPESCRIPT_PLAYWRIGHT_TEST_FILTER_VARIABLE, filter);
         }
 
@@ -1992,7 +2015,17 @@ mod tests {
         cx.update(settings::init);
         let fs = FakeFs::new(cx.executor());
         let root = Path::new(path!("/root"));
-        let source = "import { test } from './fixtures';\ntest('other test', () => {});\ntest(\n  'same name',\n  () => {},\n);\n";
+        let source = r#"import { test } from './fixtures';
+test.describe('Проверка авторизации', () => {
+  test(
+    'Авторизация по ASMP',
+    async () => {
+      await test.step('step', async () => {});
+      await test.step.skip('skipped step', async () => {});
+    },
+  );
+});
+"#;
         fs.insert_tree(
             root,
             json!({
@@ -2023,59 +2056,65 @@ mod tests {
                 .with_context_provider(Some(provider.clone())),
         );
         buffer.update(cx, |buffer, cx| buffer.set_language(Some(language), cx));
-        let (worktree_id, location) = buffer.read_with(cx, |buffer_ref, cx| {
-            let snapshot = buffer_ref.snapshot();
-            let runnable = snapshot
+        let (worktree_id, runnable_anchors) = buffer.read_with(cx, |buffer, cx| {
+            let snapshot = buffer.snapshot();
+            let anchors = snapshot
                 .runnable_ranges(0..source.len())
-                .last()
-                .expect("second test runnable");
-            let anchor = snapshot.anchor_after(runnable.run_range.start);
-            let worktree_id = buffer_ref.file().expect("project file").worktree_id(cx);
-            (
-                worktree_id,
-                Location {
-                    buffer: buffer.clone(),
-                    range: anchor..anchor,
-                },
-            )
+                .map(|runnable| snapshot.anchor_after(runnable.run_range.start))
+                .collect::<Vec<_>>();
+            let worktree_id = buffer.file().expect("project file").worktree_id(cx);
+            (worktree_id, anchors)
         });
-        let context = project
-            .update(cx, |project, cx| {
-                project.task_store().update(cx, |store, cx| {
-                    store.task_context_for_location(TaskVariables::default(), location, cx)
-                })
-            })
-            .await
-            .expect("build task context")
-            .expect("local project task context");
+        let [suite_anchor, test_anchor] = runnable_anchors.as_slice() else {
+            panic!("only the suite and the test should be runnable");
+        };
         let templates = cx
             .update(|cx| provider.associated_tasks(Some(buffer.clone()), cx))
             .await
             .expect("task templates");
-        let menu = templates
-            .0
-            .iter()
-            .filter(|template| template.tags.iter().any(|tag| tag == "js-test"))
-            .filter_map(|template| template.resolve_task("typescript", &context))
-            .collect::<Vec<_>>();
-        let [vitest, playwright] = menu.as_slice() else {
-            panic!("expected Playwright and Vitest tasks");
-        };
-        assert_eq!(playwright.resolved_label, "playwright test same name");
-        assert_eq!(playwright.resolved.command.as_deref(), Some("npm"));
-        assert_eq!(playwright.resolved.cwd.as_deref(), Some(root));
-        let (filter, args) = playwright
-            .resolved
-            .args
-            .split_last()
-            .expect("Playwright args");
-        assert_eq!(args, ["exec", "--", "playwright", "test"]);
-        assert!(
-            filter.ends_with(r#"smoke \u005bpw\u005d\u002espec\u002ets$/:3""#),
-            "{filter}"
-        );
-        assert_eq!(vitest.resolved_label, "vitest test same name");
-        assert!(vitest.resolved.args.iter().any(|arg| arg == "vitest"));
+        for (anchor, kind, title, line) in [
+            (*suite_anchor, "suite", "Проверка авторизации", 2),
+            (*test_anchor, "test", "Авторизация по ASMP", 3),
+        ] {
+            let location = Location {
+                buffer: buffer.clone(),
+                range: anchor..anchor,
+            };
+            let context = project
+                .update(cx, |project, cx| {
+                    project.task_store().update(cx, |store, cx| {
+                        store.task_context_for_location(TaskVariables::default(), location, cx)
+                    })
+                })
+                .await
+                .expect("build task context")
+                .expect("local project task context");
+            let menu = templates
+                .0
+                .iter()
+                .filter(|template| template.tags.iter().any(|tag| tag == "js-test"))
+                .filter_map(|template| template.resolve_task("typescript", &context))
+                .collect::<Vec<_>>();
+            let [vitest, playwright] = menu.as_slice() else {
+                panic!("expected Playwright and Vitest tasks");
+            };
+            assert_eq!(
+                playwright.resolved_label,
+                format!("playwright {kind} {title}")
+            );
+            assert_eq!(playwright.resolved.command.as_deref(), Some("npm"));
+            assert_eq!(playwright.resolved.cwd.as_deref(), Some(root));
+            let (filter, args) = playwright
+                .resolved
+                .args
+                .split_last()
+                .expect("Playwright args");
+            assert_eq!(args, ["exec", "--", "playwright", "test"]);
+            let expected = format!(r#"smoke \u005bpw\u005d\u002espec\u002ets$/:{line}""#);
+            assert!(filter.ends_with(expected.as_str()), "{filter}");
+            assert_eq!(vitest.resolved_label, format!("vitest test {title}"));
+            assert!(vitest.resolved.args.iter().any(|arg| arg == "vitest"));
+        }
 
         cx.update_global::<SettingsStore, _>(|store, cx| {
             store
@@ -2098,7 +2137,10 @@ mod tests {
             .filter(|template| template.tags.iter().any(|tag| tag == "js-test"))
             .map(|template| template.label.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(runnable_labels, ["playwright test $ZED_SYMBOL"]);
+        let [label] = runnable_labels.as_slice() else {
+            panic!("expected Playwright to be the only runnable test task");
+        };
+        assert!(label.starts_with("playwright "));
         assert!(
             templates
                 .0

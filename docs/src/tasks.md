@@ -345,6 +345,8 @@ In doing so, you can change which task is shown in the runnables indicator.
 When `package.json` declares `@playwright/test`, the run button next to a
 JavaScript or TypeScript test can run it with Playwright. If Zed also detects
 another test runner, choose **playwright test** from the run button's menu.
+Choose **playwright suite** to run all tests in a `test.describe` group.
+A `test.step` call runs as part of its test and has no separate run button.
 
 To use Playwright for all JavaScript and TypeScript test run buttons in the
 workspace, add this to `.zed/settings.json`:
