@@ -1,0 +1,78 @@
+name: Build Zed Dev for Windows (fork)
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Branch, tag, or full commit SHA to build
+        required: true
+        default: fix/playwright-test-runner
+        type: string
+      run_playwright_test:
+        description: Run the Playwright runner regression test (turn off for the baseline)
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 180
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG: '0'
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+    steps:
+      - name: Enable long Git paths on the runner
+        run: git config --global core.longpaths true
+
+      - name: Check out the selected Zed source
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          ref: ${{ inputs.source_ref }}
+          persist-credentials: false
+
+      - name: Test and build Zed
+        shell: pwsh
+        env:
+          RUN_PLAYWRIGHT_TEST: ${{ inputs.run_playwright_test }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $visualStudio = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $visualStudio) { throw 'Visual Studio with MSVC x64 tools was not found' }
+          & "$visualStudio\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+
+          Get-PSDrive -PSProvider FileSystem
+          git rev-parse HEAD
+          rustc --version
+
+          if ($env:RUN_PLAYWRIGHT_TEST -eq 'true') {
+            $testName = 'typescript::tests::test_playwright_runnable_menu_and_project_preference'
+            cargo test --locked --package languages --lib $testName -- --exact | Tee-Object -Variable testOutput
+            if ($LASTEXITCODE -ne 0 -or $testOutput -cnotcontains "test $testName ... ok") {
+              throw "The expected regression test did not pass: $testName"
+            }
+          }
+
+          cargo build --locked --package zed
+
+      - name: Collect Zed and its terminal binaries
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist, dist/x64, dist/arm64
+          Copy-Item -Path target/debug/zed.exe, target/debug/conpty.dll -Destination dist
+          Copy-Item -Path target/debug/x64/OpenConsole.exe -Destination dist/x64
+          Copy-Item -Path target/debug/arm64/OpenConsole.exe -Destination dist/arm64
+          git rev-parse HEAD | Set-Content dist/source-commit.txt
+
+      - name: Upload the Windows build
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: zed-dev-windows-x64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
