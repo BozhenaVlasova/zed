@@ -478,7 +478,7 @@ fn playwright_runnable_context(
     })
     .any(|function| {
         let name = function.child_by_field_name("property").unwrap_or(function);
-        buffer.text_for_range(name.byte_range()).eq("describe".chars())
+        buffer.chars_for_range(name.byte_range()).eq("describe".chars())
     });
     let kind = if is_suite { "suite" } else { "test" };
 
